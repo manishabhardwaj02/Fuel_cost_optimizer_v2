@@ -10,6 +10,13 @@ import altair as alt
 from route_data import routes, cities_coords # Assuming route_data.py is in the same directory
 from streamlit_folium import st_folium
 
+# ---- Run state defaults
+if 'run_status' not in st.session_state:
+    st.session_state['run_status'] = 'idle'   # 'idle' | 'running' | 'success' | 'error'
+if 'all_logs' not in st.session_state:
+    st.session_state['all_logs'] = []
+    
+
 # --- START OF ADAPTED CORE LOGIC (from your provided script) ---
 # --- (Normally this would be in fuel_optimizer_core.py and imported) ---
 
@@ -129,6 +136,26 @@ def get_station_by_id(station_id, all_stations):
             return station
     return None
 
+
+def clear_results():
+    for k in [
+        'solution_data','pois_used','pulp_vars',
+        'current_route.name','current_route.start_location_miles','current_route.end_location_miles',
+        'current_route_flag','city_endpoint','truck_tank_cap','safety_buffer',
+        'desired_end_fuel','stoppage_cost','start_fuel','len_stops'
+    ]:
+        st.session_state.pop(k, None)
+
+def mark_error(logs=None, msg=None):
+    st.session_state['run_status'] = 'error'
+    if msg:
+        st.error(msg)
+    if logs:
+        st.session_state['all_logs'] = logs
+    clear_results()
+    # stop so we don't render stale success below
+    st.stop()
+
 def optimize_fuel_stops(
     truck, # Assuming Truck object with attributes like tank_capacity_gal, avg_consumption_gal_per_mile
     route, # Assuming Route object with attributes like name, start_location_miles, end_location_miles, station_ids_in_order
@@ -137,7 +164,8 @@ def optimize_fuel_stops(
     desired_end_fuel_gal: float,
     min_buffer_fuel_gal: float,
     max_refueling_stops: int, # Keep parameter in function signature, but it will be ignored
-    log_area=None): # Pass streamlit element for logging
+    log_area=None,
+    refuel_mode: str = "free"): # Pass streamlit element for logging
 
     start_city = routes[route.name]['cities'][0] if route.name in routes else "Unknown Start"
     end_city = routes[route.name]['cities'][-1] if route.name in routes else "Unknown End"
@@ -260,6 +288,16 @@ def optimize_fuel_stops(
         _log("Info: No actual fuel stations identified on the route for optimization variables.")
 
 
+    # === NEW: refuel-policy helpers ===
+    M = truck.tank_capacity_gal
+    
+    # For dynamic mode we want per-station binaries to choose half or full
+    y_half, y_full = {}, {}
+    if refuel_mode == "dynamic" and actual_station_poi_indices:
+        y_half = pulp.LpVariable.dicts("HalfDecision", actual_station_poi_indices, cat='Binary')
+        y_full = pulp.LpVariable.dicts("FullDecision", actual_station_poi_indices, cat='Binary')
+        
+    
     # --- Objective Function: Minimize Total Cost (Fuel Cost + Stoppage Cost) ---
     total_cost = pulp.LpAffineExpression()
     for i in range(num_pois):
@@ -296,13 +334,42 @@ def optimize_fuel_stops(
                  _log(f"Critical Error during constraint setup: POI {i} ({pois[i]['name']}) is station but has inconsistent setup for stop_decision. Skipping constraints for this POI.")
                  continue
              prob += fuel_after_purchase_gal[i] == fuel_at_arrival_gal[i] + fuel_purchased_gal[i], f"FuelBalanceAfterPurchase_{pois[i]['id']}"
-
-             # Link purchase amount to stop decision for stations
-             prob += fuel_purchased_gal[i] <= truck.tank_capacity_gal * stop_decision[i], f"LinkPurchaseToStopDecisionUpper_{pois[i]['id']}"
-             # If stop_decision is 1, must purchase at least a minimal amount (e.g., 0.01 gal) to avoid numerical issues
-             prob += fuel_purchased_gal[i] >= 0.01 * stop_decision[i], f"LinkPurchaseToStopDecisionLower_{pois[i]['id']}"
-             # Cannot purchase more than tank capacity minus fuel on arrival
-             prob += fuel_purchased_gal[i] <= truck.tank_capacity_gal - fuel_at_arrival_gal[i], f"PurchaseCapacityLimit_{pois[i]['id']}"
+             prob += fuel_purchased_gal[i] >= 0, f"NonnegativePurchase_{pois[i]['id']}"
+             
+             
+             if refuel_mode == "free":
+                # Mode 1: original behavior — allow any purchase when you decide to stop
+                prob += fuel_purchased_gal[i] <= truck.tank_capacity_gal * stop_decision[i], f"PurchaseImpliedByStop_{pois[i]['id']}"
+                
+             elif refuel_mode == "full_all":
+                # Mode 2: if we stop, we must depart FULL
+                target = truck.tank_capacity_gal
+                # If stop=1 => after == target ; if stop=0 => released by big-M
+                prob += fuel_after_purchase_gal[i] <= target + M * (1 - stop_decision[i]), f"FullUpper_{pois[i]['id']}"
+                prob += fuel_after_purchase_gal[i] >= target - M * (1 - stop_decision[i]), f"FullLower_{pois[i]['id']}"
+                # If no stop, force no change at this POI: after == arrival
+                prob += fuel_after_purchase_gal[i] - fuel_at_arrival_gal[i] <= M * stop_decision[i], f"NoStopNoIncrease_{pois[i]['id']}"
+                prob += fuel_at_arrival_gal[i] - fuel_after_purchase_gal[i] <= M * stop_decision[i], f"NoStopNoDecrease_{pois[i]['id']}"
+                        
+             else:  # refuel_mode == "dynamic"
+                # Mode 3: solver chooses HALF or FULL when we stop
+                prob += y_half[i] + y_full[i] == stop_decision[i], f"HalfOrFullChoice_{pois[i]['id']}"
+                half_target = 0.5 * truck.tank_capacity_gal
+                full_target = truck.tank_capacity_gal
+                target_expr = half_target * y_half[i] + full_target * y_full[i]
+                # If stop=1 => after == chosen target ; else released by big-M
+                prob += fuel_after_purchase_gal[i] <= target_expr + M * (1 - stop_decision[i]), f"DynTargetUpper_{pois[i]['id']}"
+                prob += fuel_after_purchase_gal[i] >= target_expr - M * (1 - stop_decision[i]), f"DynTargetLower_{pois[i]['id']}"
+                # If no stop, force no change at this POI: after == arrival
+                prob += fuel_after_purchase_gal[i] - fuel_at_arrival_gal[i] <= M * stop_decision[i], f"DynNoStopNoIncrease_{pois[i]['id']}"
+                prob += fuel_at_arrival_gal[i] - fuel_after_purchase_gal[i] <= M * stop_decision[i], f"DynNoStopNoDecrease_{pois[i]['id']}"
+             
+                # Link purchase amount to stop decision for stations
+                #prob += fuel_purchased_gal[i] <= truck.tank_capacity_gal * stop_decision[i], f"LinkPurchaseToStopDecisionUpper_{pois[i]['id']}"
+                # If stop_decision is 1, must purchase at least a minimal amount (e.g., 0.01 gal) to avoid numerical issues
+                #prob += fuel_purchased_gal[i] >= 0.01 * stop_decision[i], f"LinkPurchaseToStopDecisionLower_{pois[i]['id']}"
+                # Cannot purchase more than tank capacity minus fuel on arrival
+                #prob += fuel_purchased_gal[i] <= truck.tank_capacity_gal - fuel_at_arrival_gal[i], f"PurchaseCapacityLimit_{pois[i]['id']}"
         else:
             # No purchase at non-station points (start/end)
             prob += fuel_after_purchase_gal[i] == fuel_at_arrival_gal[i], f"NoPurchaseNonStation_{pois[i]['id']}"
@@ -510,6 +577,18 @@ with st.sidebar:
     safety_buffer = st.number_input("Safety Buffer Fuel (Gallons)", min_value=0.0, max_value=truck_tank_cap/2, value=70.0, step=5.0)
     stoppage_cost = st.number_input("Stoppage cost", min_value=0, max_value=1000, value=10, step=1)
 
+    refuel_mode_label = st.selectbox(
+        "Refuel policy",
+        ["No Constraint", "Full tank at each stop", "Dynamic per station (Half/Full)"],
+        index=0
+    )
+    
+    refuel_mode = (
+        "free" if refuel_mode_label.startswith("No")
+        else "full_all" if refuel_mode_label.startswith("Full")
+        else "dynamic"
+    )
+    
     run_button = st.button("Run Optimization")
 
 # --- Main Area for Results ---
@@ -517,27 +596,51 @@ st.header("Optimization Results")
 log_expander = st.expander("Show Logs")
 log_placeholder = log_expander.empty() # For dynamic log updates if needed, or just display all at end
 
+    
 if run_button:
+    st.session_state['run_status'] = 'running'
+    clear_results() 
     all_logs = []
-    log_placeholder.info("Starting process...")
+
+    # --- helper: render full buffer into the log area ---
+    def flush_logs():
+        log_placeholder.markdown("```\n" + "\n".join(all_logs[-500:]) + "\n```")
+
+    # --- proxy that optimizer can call .info(msg) on ---
+    class LoggerProxy:
+        def __init__(self, placeholder, buf):
+            self.placeholder = placeholder
+            self.buf = buf
+        def info(self, msg):
+            self.buf.append(str(msg))
+            self.placeholder.markdown("```\n" + "\n".join(self.buf[-500:]) + "\n```")
+
+    logger_proxy = LoggerProxy(log_placeholder, all_logs)
+
+    all_logs.append("Starting process...")
+    flush_logs()
 
     excel_to_load = default_excel_file
-    if default_excel_file is None :
+    if default_excel_file is None:
         all_logs.append(f"No file uploaded, using default: {default_excel_file}")
+        flush_logs()
     
     all_fuel_stations, city_endpoint, load_logs = load_stations_and_endpoint_from_excel(excel_to_load, stoppage_cost)
     all_logs.extend(load_logs)
+    flush_logs()
 
     if not city_endpoint:
         all_logs.append(f"CRITICAL: Endpoint (Store No = {endpoint_store_no}) not found. Cannot define route.")
         st.error(f"CRITICAL: Endpoint (Store No = {endpoint_store_no}) not found. Cannot define route. Check logs.")
-        log_placeholder.text("\n".join(all_logs))
-        st.stop() # Stop further execution for this run
+        flush_logs()
+        mark_error(all_logs)
+        #st.stop()  # early exit after showing logs
 
     all_logs.append(f"Detected Endpoint: Name='{city_endpoint['name']}', Location={city_endpoint['location_miles']:.2f} miles.")
     all_logs.append(f"Total actual fuel stations loaded: {len(all_fuel_stations)}")
     if not all_fuel_stations:
-         all_logs.append(f"Warning: No actual fuel stations were loaded. Check data and column names.")
+        all_logs.append("Warning: No actual fuel stations were loaded. Check data and column names.")
+    flush_logs()
 
     my_truck = Truck(name=truck_name, tank_capacity_gal=truck_tank_cap, avg_consumption_gal_per_mile=gpm)
 
@@ -552,28 +655,66 @@ if run_button:
     )
     all_logs.append(f"Defined Route: {current_route.name} from {current_route.start_location_miles:.2f} miles to {current_route.end_location_miles:.2f} miles (Destination: {city_endpoint['name']})")
     all_logs.append(f"Number of fuel stations selected for this route (before destination): {len(station_ids_for_route)}")
-    if not station_ids_for_route and current_route.end_location_miles > 0 :
-         all_logs.append("Warning: No fuel stations identified on the route before the destination.")
-
-
+    if not station_ids_for_route and current_route.end_location_miles > 0:
+        all_logs.append("Warning: No fuel stations identified on the route before the destination.")
     all_logs.append(f"Truck: {my_truck.name}, Capacity={my_truck.tank_capacity_gal:.1f} Gal, Consumption={my_truck.avg_consumption_gal_per_mile:.4f} Gal/Mile ({1/my_truck.avg_consumption_gal_per_mile:.1f} MPG)")
     all_logs.append(f"Fuel Parameters: Start={start_fuel:.1f} Gal, Desired End at {city_endpoint['name']}={desired_end_fuel:.1f} Gal, Safety Buffer={safety_buffer:.1f} Gal")
+    flush_logs()
     
-    log_placeholder.text("\n".join(all_logs) + "\nRunning PuLP optimizer...")
+    # --- Feasibility guards (flush before stopping) ---
+    if safety_buffer > truck_tank_cap:
+        st.error("Safety Buffer is greater than Tank Capacity — infeasible. Reduce buffer or increase capacity.")
+        all_logs.append("Guard failed: safety_buffer > tank_capacity")
+        flush_logs()
+        mark_error(all_logs)
+        #st.stop()
 
-    # --- Run Optimization ---
-    solution_data, opt_logs, pois_used, pulp_vars = optimize_fuel_stops(
-        truck=my_truck,
-        route=current_route,
-        all_stations_data=all_fuel_stations,
-        start_fuel_gal=start_fuel,
-        desired_end_fuel_gal=desired_end_fuel,
-        min_buffer_fuel_gal=safety_buffer,
-        max_refueling_stops=10, # Ignored in the function, but kept for clarity
-    )
-    all_logs.extend(opt_logs)
+    if start_fuel < safety_buffer:
+        st.error("Starting Fuel is less than the Safety Buffer — infeasible with current settings.")
+        all_logs.append("Guard failed: start_fuel < safety_buffer")
+        flush_logs()
+        mark_error(all_logs)
+        #st.stop()
+
+    if desired_end_fuel > truck_tank_cap:
+        st.warning("Desired end fuel exceeds tank capacity; the solver can only meet up to tank capacity.")
+        all_logs.append("Notice: desired_end_fuel > tank_capacity")
+        flush_logs()
+
+    if refuel_mode == "dynamic" and (0.5 * truck_tank_cap) < safety_buffer:
+        st.info("Dynamic mode: Half-tank target is below the Safety Buffer — half will never be selected; optimizer will choose full when stopping.")
+        all_logs.append("Info: half target below safety buffer; dynamic will pick full")
+        flush_logs()
+    
+    all_logs.append("Running PuLP optimizer...")
+    flush_logs()
+
+    # --- Run Optimization with UI-visible exceptions ---
+    try:
+        solution_data, opt_logs, pois_used, pulp_vars = optimize_fuel_stops(
+            truck=my_truck,
+            route=current_route,
+            all_stations_data=all_fuel_stations,
+            start_fuel_gal=start_fuel,
+            desired_end_fuel_gal=desired_end_fuel,
+            min_buffer_fuel_gal=safety_buffer,
+            max_refueling_stops=10,  # ignored inside
+            log_area=logger_proxy,    # <<<<< pass the proxy, not the raw placeholder
+            refuel_mode=refuel_mode
+        )
+    except Exception as e:
+        all_logs.append(f"EXC: {type(e).__name__}: {e}")
+        st.exception(e)     # red traceback box
+        flush_logs()
+        mark_error(all_logs)
+        #st.stop()
+
+    # copy optimizer’s buffer into ours and flush
+    all_logs.extend(opt_logs or [])
+    flush_logs()
 
     if solution_data and pois_used and pulp_vars:
+        st.session_state['run_status'] = 'success'
         st.session_state['solution_data'] = solution_data
         st.session_state['pois_used'] = pois_used
         st.session_state['pulp_vars'] = pulp_vars
@@ -589,33 +730,69 @@ if run_button:
         st.session_state['stoppage_cost'] = stoppage_cost
         st.session_state['start_fuel'] = start_fuel
         st.session_state['len_stops'] = len(solution_data['stops'])
-
     else:
-        st.error("Optimization failed or no solution found. Check logs for details.")
-        if current_route: # Basic info if route was defined
-            fuel_needed_approx = (current_route.end_location_miles * my_truck.avg_consumption_gal_per_mile) 
-            all_logs.append(f"Approx fuel needed for route distance: {fuel_needed_approx:.2f} Gallons")
-            max_range_on_start_fuel_approx = (start_fuel - safety_buffer) / my_truck.avg_consumption_gal_per_mile if my_truck.avg_consumption_gal_per_mile > 0 else 0
-            all_logs.append(f"Approx max range on start fuel (with buffer): {max_range_on_start_fuel_approx:.2f} Miles")
-
-    log_placeholder.text("\n".join(all_logs)) # Display all collected logs at the end
-    all_logs.append("\n--- Script finished for this run ---")
+        st.session_state['all_logs'] = all_logs
+        #st.error("No feasible optimization solution found for the given input.")
+        all_logs.append("Optimization failed or route is infeasible with current fuel settings.")
+        mark_error(all_logs, "No feasible optimization solution for the chosen refuel policy and parameters.")
         
+        # Helpful diagnostics
+        if safety_buffer > truck_tank_cap:
+            all_logs.append("Error cause: Safety buffer exceeds tank capacity. Reduce the buffer or increase capacity.")
+            st.error("Safety buffer exceeds tank capacity. Reduce it or increase tank size.")
+        elif start_fuel < safety_buffer:
+            all_logs.append("Error cause: Start fuel is less than safety buffer.")
+            st.error("Starting fuel is below the minimum safety buffer — infeasible configuration.")
+        elif desired_end_fuel > truck_tank_cap:
+            all_logs.append("Warning: Desired end fuel exceeds tank capacity; solver capped it to tank capacity.")
+            st.warning("Desired end fuel exceeds tank capacity — solver couldn’t meet target.")
+        elif not station_ids_for_route:
+            all_logs.append("Error cause: No fuel stations on route before destination.")
+            st.error("No fuel stations found along this route — cannot complete optimization.")
+        else:
+            all_logs.append("Unknown infeasibility cause — check fuel distances and buffer settings.")
+            st.error("Unknown infeasibility: Check logs for details or try adjusting buffer and start fuel.")
 
+        if current_route:
+            fuel_needed_approx = (current_route.end_location_miles * my_truck.avg_consumption_gal_per_mile)
+            all_logs.append(f"Approx fuel needed for route distance: {fuel_needed_approx:.2f} Gallons")
+            max_range_on_start_fuel_approx = (
+                (start_fuel - safety_buffer) / my_truck.avg_consumption_gal_per_mile
+                if my_truck.avg_consumption_gal_per_mile > 0 else 0
+            )
+            
+            all_logs.append(f"Approx max range on start fuel (with buffer): {max_range_on_start_fuel_approx:.2f} Miles")
+            
+    all_logs.append("\n--- Script finished for this run ---")
+    flush_logs()
+
+
+
+# --- Decide what to render after pressing or not pressing Run ---
+status = st.session_state.get('run_status', 'idle')
+
+if status == 'success':
+    st.success(f"Optimization Successful — Route: {st.session_state.get('current_route.name', '')}")
+elif status == 'error':
+    st.error("Last run failed — check logs below.")
 else:
     st.info("Adjust parameters in the sidebar and click 'Run Optimization'.")
 
+# Always show whatever logs we have
+if st.session_state.get('all_logs'):
+    with log_expander:
+        st.code("\n".join(st.session_state['all_logs']))
 
-if 'solution_data' in st.session_state and 'pois_used' in st.session_state:
+# Only show results when the last run was successful
+if status == 'success' and 'solution_data' in st.session_state and 'pois_used' in st.session_state:
     solution_data = st.session_state['solution_data']
     pois_used = st.session_state['pois_used']
     pulp_vars = st.session_state['pulp_vars']
     current_route_name = st.session_state['current_route.name']
     current_route_start_miles = st.session_state['current_route.start_location_miles']
     current_route_end_miles = st.session_state['current_route.end_location_miles']
-    current_route_flag =st.session_state['current_route_flag']
+    current_route_flag = st.session_state['current_route_flag']
     city_endpoint = st.session_state['city_endpoint']
-    all_logs = st.session_state['all_logs']
     truck_tank_cap = st.session_state['truck_tank_cap']
     safety_buffer = st.session_state['safety_buffer']
     desired_end_fuel = st.session_state['desired_end_fuel']
@@ -623,9 +800,6 @@ if 'solution_data' in st.session_state and 'pois_used' in st.session_state:
     start_fuel = st.session_state['start_fuel']
     len_stops = st.session_state['len_stops']
 
-    
-    # Show success message
-    st.success("Optimization Successful!")
 
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Fuel Cost", f"${solution_data['fuel_cost']:.2f}")
@@ -732,7 +906,7 @@ if 'solution_data' in st.session_state and 'pois_used' in st.session_state:
         height=500
     ).interactive() # Allow zooming and panning
 
-    st.altair_chart(final_chart, use_container_width=True)
+    st.altair_chart(final_chart, width='stretch')
 
     # Map of route with stations
     st.subheader("Route Map with Stations")
@@ -882,5 +1056,5 @@ if 'solution_data' in st.session_state and 'pois_used' in st.session_state:
 
     else:
         st.info("No points of interest available to display on the map.")
-
-
+        
+        
